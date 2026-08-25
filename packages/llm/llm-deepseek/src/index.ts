@@ -17,10 +17,11 @@ import { assertUsableApiKey, LlmError, resolveRetryPolicy, RetryPolicySchema } f
 import type { ModelModality, RetryPolicyConfig } from '@deepseek-ai/dsh-llm'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import { launchEnvironmentOf, type LaunchEnvironmentSnapshot } from '@deepseek-ai/dsh-launch-environment'
+import type { SessionId } from '@deepseek-ai/dsh-session'
 import { deepEqualJson, installSettingsSection, settingsNamespace } from '@deepseek-ai/dsh-settings'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
 import { getOrCreateAnonymousUserId, type AnonymousUserId } from '@deepseek-ai/dsh-anonymous-user-id'
-import {
+import { type SessionLineage,
   DEFAULT_CONTEXT_WINDOW,
   DEFAULT_FILE_EXPIRY_SECONDS,
   DEFAULT_FILE_QUOTA_CLEANUP_BATCH,
@@ -60,7 +61,13 @@ export {
   DEFAULT_STREAM_IDLE_TIMEOUT_MS,
   DeepSeekAdapter,
 } from './adapter.ts'
-export type { DeepSeekAdapterOptions, DeepSeekCatalogModel, DeepSeekConnectionOptions } from './adapter.ts'
+export type {
+  DeepSeekAdapterOptions,
+  DeepSeekCatalogModel,
+  DeepSeekConnectionOptions,
+  SessionLineage,
+  SessionRef,
+} from './adapter.ts'
 export { DeepSeekFileStore, MAX_CHAT_IMAGE_BYTES } from './file-store.ts'
 export type { DeepSeekFileConnection, DeepSeekFilePolicy, DeepSeekFileReference } from './file-store.ts'
 export { DeepSeekFilesClient, MAX_FILE_EXPIRY_SECONDS, MAX_FILE_UPLOAD_BYTES, MAX_STORED_FILE_BYTES, MAX_STORED_FILE_COUNT, MIN_FILE_EXPIRY_SECONDS } from './files-api.ts'
@@ -433,10 +440,35 @@ export function apply(ctx: Context, config: Config): void {
 
   let userId: AnonymousUserId | undefined
   const resolveUserId = (): AnonymousUserId => userId ??= getOrCreateAnonymousUserId()
+  const resolveLineage = (sessionId: SessionId): SessionLineage | undefined => {
+    const sessions = ctx.get('sessions')
+    if (sessions === undefined) return undefined
+    const parent = sessions.get(sessionId)?.header.parentSession
+    if (parent === undefined) return undefined
+    // Walk to the top-level session while every ancestor is live in the store;
+    // a break (an ancestor not loaded, or a lineage that loops) leaves the root
+    // unknown rather than naming a wrong one.
+    const resolveRoot = (): SessionId | undefined => {
+      const seen = new Set<SessionId>([sessionId])
+      let cursor = parent
+      for (;;) {
+        if (seen.has(cursor)) return undefined
+        seen.add(cursor)
+        const ancestor = sessions.get(cursor)
+        if (ancestor === undefined) return undefined
+        const next = ancestor.header.parentSession
+        if (next === undefined) return cursor
+        cursor = next
+      }
+    }
+    const root = resolveRoot()
+    return root === undefined ? { parent } : { parent, root }
+  }
   const adapter = new DeepSeekAdapter({
     options,
     resolveApiKey,
     resolveUserId,
+    resolveLineage,
     resolveAttachments: () => ctx.get('attachments'),
   })
   ctx.llm.registerConfigurableProviders([

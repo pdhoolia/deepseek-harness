@@ -16,7 +16,7 @@ import LlmRuntime, { CallId, createUserMessage,
 } from '@deepseek-ai/dsh-llm'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
 import { getOrCreateAnonymousUserId, type AnonymousUserId } from '@deepseek-ai/dsh-anonymous-user-id'
-import { SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
 import * as LlmDeepSeek from '@deepseek-ai/dsh-llm-deepseek'
 import { DeepSeekAdapter, resolveAdapterOptions } from '@deepseek-ai/dsh-llm-deepseek'
 import { httpErrorCode, resolveRequestImagePolicy } from '../src/adapter.ts'
@@ -954,6 +954,64 @@ describe('DeepSeekAdapter against a mock server', () => {
 
     expect(server.headers[0]?.['x-deepseek-harness-session-id']).toBe('child-session')
     expect(server.headers[0]?.['x-deepseek-harness-user-id']).toBe(getOrCreateAnonymousUserId())
+  })
+
+  describe('subagent lineage headers', () => {
+    const hi = () => [createUserMessage({
+      content: [{ type: 'text', text: 'hi' }],
+      source: { kind: 'plugin', plugin: 'test' },
+    })]
+    async function lineageHarness(baseURL: string) {
+      const ctx = await harness(baseURL)
+      await ctx.plugin(SessionStore)
+      return ctx
+    }
+
+    it('sends no lineage for a top-level session or one the store does not know', async () => {
+      const server = await mockServer([{ kind: 'sse', events: textEvents }, { kind: 'sse', events: textEvents }])
+      const ctx = await lineageHarness(server.url)
+      ctx.sessions.create(SessionId('root'))
+
+      await assemble(ctx, { model: 'deepseek-v4-flash', messages: hi(), sessionId: SessionId('root') })
+      await assemble(ctx, { model: 'deepseek-v4-flash', messages: hi(), sessionId: SessionId('unknown') })
+
+      for (const headers of server.headers) {
+        expect(headers).not.toHaveProperty('x-deepseek-harness-parent-session-id')
+        expect(headers).not.toHaveProperty('x-deepseek-harness-root-session-id')
+      }
+    })
+
+    it('names the parent and the top-level root of a subagent child, walking nested delegations', async () => {
+      const server = await mockServer([{ kind: 'sse', events: textEvents }, { kind: 'sse', events: textEvents }])
+      const ctx = await lineageHarness(server.url)
+      ctx.sessions.create(SessionId('root'))
+      ctx.sessions.create(SessionId('child'), { meta: { parentSession: SessionId('root') } })
+      ctx.sessions.create(SessionId('grandchild'), { meta: { parentSession: SessionId('child') } })
+
+      await assemble(ctx, { model: 'deepseek-v4-flash', messages: hi(), sessionId: SessionId('child') })
+      await assemble(ctx, { model: 'deepseek-v4-flash', messages: hi(), sessionId: SessionId('grandchild') })
+
+      expect(server.headers[0]?.['x-deepseek-harness-parent-session-id']).toBe('root')
+      expect(server.headers[0]?.['x-deepseek-harness-root-session-id']).toBe('root')
+      expect(server.headers[1]?.['x-deepseek-harness-parent-session-id']).toBe('child')
+      expect(server.headers[1]?.['x-deepseek-harness-root-session-id']).toBe('root')
+    })
+
+    it('names only the parent when the chain cannot be walked to a top-level session', async () => {
+      const server = await mockServer([{ kind: 'sse', events: textEvents }, { kind: 'sse', events: textEvents }])
+      const ctx = await lineageHarness(server.url)
+      ctx.sessions.create(SessionId('orphan'), { meta: { parentSession: SessionId('gone') } })
+      ctx.sessions.create(SessionId('a'), { meta: { parentSession: SessionId('b') } })
+      ctx.sessions.create(SessionId('b'), { meta: { parentSession: SessionId('a') } })
+
+      await assemble(ctx, { model: 'deepseek-v4-flash', messages: hi(), sessionId: SessionId('orphan') })
+      await assemble(ctx, { model: 'deepseek-v4-flash', messages: hi(), sessionId: SessionId('a') })
+
+      expect(server.headers[0]?.['x-deepseek-harness-parent-session-id']).toBe('gone')
+      expect(server.headers[0]).not.toHaveProperty('x-deepseek-harness-root-session-id')
+      expect(server.headers[1]?.['x-deepseek-harness-parent-session-id']).toBe('b')
+      expect(server.headers[1]).not.toHaveProperty('x-deepseek-harness-root-session-id')
+    })
   })
 
   it('marks the auxiliary compaction call on the wire', async () => {

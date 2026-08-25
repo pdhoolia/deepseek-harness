@@ -107,6 +107,31 @@ export interface DeepSeekConnectionOptions {
   retryPolicy: ResolvedRetryPolicy
 }
 
+/** A session id as stamped on {@link GenerateOptions.sessionId}. */
+export type SessionRef = NonNullable<GenerateOptions['sessionId']>
+
+/**
+ * Where a session sits in its delegation tree: `parent` is the session it was
+ * created under; `root` is the top-level session, present only when every
+ * ancestor between them could be resolved.
+ */
+export interface SessionLineage {
+  readonly parent: SessionRef
+  readonly root?: SessionRef
+}
+
+/**
+ * Transport metadata naming a subagent session's parent and, when resolvable,
+ * its root, so a host can fold a delegation tree under its top-level session.
+ */
+function lineageHeaders(lineage: SessionLineage | undefined): Record<string, string> {
+  if (lineage === undefined) return {}
+  return {
+    'x-deepseek-harness-parent-session-id': String(lineage.parent),
+    ...lineage.root === undefined ? {} : { 'x-deepseek-harness-root-session-id': String(lineage.root) },
+  }
+}
+
 /** Constructor options for {@link DeepSeekAdapter}: the operation-local resolution hooks the plugin owns. */
 export interface DeepSeekAdapterOptions {
   /** Current validated connection facts; called once per operation. */
@@ -120,6 +145,12 @@ export interface DeepSeekAdapterOptions {
   resolveApiKey: (connection: DeepSeekConnectionOptions) => Promise<string>
   /** Resolve the harness-home anonymous id shared with telemetry and feedback. */
   resolveUserId: () => AnonymousUserId
+  /**
+   * Resolve the delegation lineage of the session a request belongs to.
+   * `undefined` for a top-level session, an unknown session, or a composition
+   * without the session store; then no lineage header is sent.
+   */
+  resolveLineage?: (sessionId: SessionRef) => SessionLineage | undefined
   /** Resolve the current durable attachment service; absence rejects image input. */
   resolveAttachments?: () => AttachmentStore | undefined
   /** Resolve the process-wide upload reuse store. */
@@ -526,6 +557,9 @@ export class DeepSeekAdapter extends LlmAdapter {
       ...options.sessionId !== undefined
         ? { 'x-deepseek-harness-session-id': String(options.sessionId) }
         : {},
+      ...lineageHeaders(
+        options.sessionId === undefined ? undefined : this.config.resolveLineage?.(options.sessionId),
+      ),
       ...options.purpose === 'compaction'
         ? { 'x-deepseek-harness-compact': '1' }
         : {},

@@ -49,6 +49,9 @@
     },
     {
       "path": "../../identity/anonymous-user-id"
+    },
+    {
+      "path": "../../core/session"
     }
   ]
 }
